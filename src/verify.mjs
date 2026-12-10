@@ -10,6 +10,7 @@ import {
 } from './reconcile.mjs';
 import { PerformanceIndex } from './performance-store.mjs';
 import { maxSharePpError, round } from './domain.mjs';
+import { runBottleAcceptance } from './bottle/acceptance.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -237,6 +238,10 @@ export async function runVerification() {
     thresholdPerSecond: 80000
   });
 
+  const bottleReport = await runBottleAcceptance();
+  for (const bottleCheck of bottleReport.checks) checks.push(bottleCheck);
+  metrics.bottle = bottleReport.metrics;
+
   const report = {
     generatedAt: new Date().toISOString(),
     ok: checks.every((checkItem) => checkItem.passed),
@@ -257,6 +262,11 @@ export async function runVerification() {
   console.log('-'.repeat(72));
   console.log(`切换珠号 P95=${switchMetrics.p95Ms}ms (P50=${switchMetrics.p50Ms}, P99=${switchMetrics.p99Ms}, max=${switchMetrics.maxMs})`);
   console.log(`观测点核对吞吐=${checkMetrics.throughputPerSecond} points/s，耗时=${checkMetrics.elapsedMs}ms，错误=${checkMetrics.errors}`);
+  console.log(`换瓶放行线：${bottleReport.checks.length} 项检查${bottleReport.ok ? '全部通过' : '存在失败'}；` +
+    `盲测最坏密度差=${bottleReport.metrics.blind.worstAbsDeltaPerFov} 颗/视场；` +
+    `误拦翻案=${bottleReport.metrics.legacy.falseBlockedIds.length} 批；` +
+    `档案验封=${bottleReport.metrics.archive.verify.okCount}/${bottleReport.metrics.archive.verify.total}；` +
+    `80×5万点签件=${bottleReport.metrics.performance.totalMs}ms（SLA 2000ms）`);
   console.log(`报告已写入 ${path.join(root, '.tmp', 'verification-report.json')}`);
   console.log(report.ok ? 'ALL ACCEPTANCE CHECKS PASSED' : 'ACCEPTANCE CHECKS FAILED');
   return report;

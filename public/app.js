@@ -13,7 +13,19 @@ const state = {
   sample: { loaded: false, plate: null, recon: null, selected: 'M001', passIndex: 0, detail: null },
   blind: { loaded: false, plate: null, recon: null, selected: 'BD-001', passIndex: 0, detail: null, vouchers: null },
   crossing: { loaded: false, plate: null, recon: null, pending: null, vouchers: null, selected: 'SEAL-CROSS-023', passIndex: 0, detail: null },
-  perf: { loaded: false, beads: [], selected: 0, page: 1, view: null, benchmark: null, lastMs: null }
+  perf: { loaded: false, beads: [], selected: 0, page: 1, view: null, benchmark: null, lastMs: null },
+  bottles: {
+    loaded: false,
+    overview: null,
+    archive: null,
+    archiveVerify: null,
+    pairDetail: null,
+    certView: null,
+    selectedCluster: null,
+    perf: null,
+    perfLoading: false,
+    sealBusy: false
+  }
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -324,6 +336,7 @@ async function loadDashboard() {
             { tab: 'sample', tag: '示例验证', tagClass: 'green', title: sample?.title ?? '示例试盘', desc: sample?.subtitle ?? '', meta: sample ? `${sample.sealedCount}颗封存珠 · ${sample.passCount}遍 · ${sample.observationCount}观测点` : '' },
             { tab: 'blind', tag: '偏置验证', tagClass: 'orange', title: blind?.title ?? '盲盘', desc: blind?.subtitle ?? '', meta: blind ? `${blind.sealedCount}颗 · ${blind.passCount}遍 · ${blind.observationCount}点；${blind.primaryBiasBand?.name ?? '未定位'}` : '' },
             { tab: 'crossing', tag: '身份纠错', tagClass: 'purple', title: crossing?.title ?? '跨边界盘', desc: crossing?.subtitle ?? '', meta: crossing ? `${crossing.sealedCount}颗 · ${crossing.passCount}遍 · 待认 ${crossing.pendingCount}` : '' },
+            { tab: 'bottles', tag: '换瓶放行签', tagClass: 'green', title: '换瓶检验台 · 多视场去重放行签', desc: '16瓶盲测（12真换瓶+4原瓶冲洗）、校准±5%、旧记录误拦翻案、共用瓶码双单、按瓶批封存验签、400万点2秒签件', meta: '最坏密度差 0 · 误拦翻案 6 批 · 档案 19 签 SHA-256' },
             { tab: 'performance', tag: '性能压测', tagClass: 'blue', title: '300万点列式索引', desc: '120珠 × 25遍 × 1000点；按珠号连续索引，分布查询不扫描全表', meta: 'P95门槛65ms · 双核核对门槛80k点/s' }
           ].map((card) => `
             <div class="disk-card" style="border:1px solid var(--line);border-radius:14px;padding:14px">
@@ -896,6 +909,7 @@ async function showTab(tab) {
   if (tab === 'sample') await loadSample();
   if (tab === 'blind') await loadBlind();
   if (tab === 'crossing') await loadCrossing();
+  if (tab === 'bottles') await loadBottles();
   if (tab === 'performance') await loadPerformance();
 }
 
@@ -1015,3 +1029,779 @@ async function init() {
 }
 
 init();
+
+// ================= 换瓶检验台 · 多视场去重放行签 =================
+
+const BOTTLE_VERDICT_META = {
+  release: { cls: 'b-v-release', text: '放行' },
+  rewash: { cls: 'b-v-rewash', text: '退回重洗' },
+  reinspect: { cls: 'b-v-reinspect', text: '待复检' }
+};
+
+function bVerdictBadge(status, label) {
+  const meta = BOTTLE_VERDICT_META[status] ?? { cls: 'b-v-unknown', text: label ?? status };
+  return `<span class="b-verdict ${meta.cls}">${esc(label ?? meta.text)}</span>`;
+}
+
+function bKindTag(kind) {
+  if (kind === 'exchange') return '<span class="tag b-tag-ex">真换瓶</span>';
+  if (kind === 'wash-control') return '<span class="tag b-tag-wash">原瓶冲洗</span>';
+  if (kind === 'legacy-replay') return '<span class="tag gray">旧记录重演</span>';
+  if (kind === 'performance-readback') return '<span class="tag blue">性能回读</span>';
+  return `<span class="tag gray">${esc(kind ?? '—')}</span>`;
+}
+
+function bKpi(label, value, sub = '', tone = '') {
+  return `<div class="b-kpi ${tone}"><div class="b-kpi-label">${esc(label)}</div>
+    <div class="b-kpi-value">${value}</div>${sub ? `<div class="b-kpi-sub">${sub}</div>` : ''}</div>`;
+}
+
+// 与 src/bottle/certificate.mjs canonicalStringify 同算法，供浏览器侧重算 SHA-256。
+function bottleCanonicalStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(bottleCanonicalStringify).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${bottleCanonicalStringify(value[key])}`).join(',')}}`;
+}
+
+async function bottleVerifySeal(certificate) {
+  if (!certificate?.seal?.payloadHash) return { ok: false, reason: 'missing-seal' };
+  if (!globalThis.crypto?.subtle) return { ok: false, reason: 'webcrypto-unavailable' };
+  const { seal, ...payload } = certificate;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bottleCanonicalStringify(payload)));
+  const recomputed = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  return {
+    ok: recomputed === seal.payloadHash,
+    expectedPrefix: seal.payloadHash.slice(0, 16),
+    recomputedPrefix: recomputed.slice(0, 16),
+    reason: recomputed === seal.payloadHash ? null : 'hash-mismatch'
+  };
+}
+
+function bottleDensityHtml(cert) {
+  const density = cert.density;
+  const domainMax = 3.2;
+  const pos = (value) => Math.max(0, Math.min(100, (Number(value ?? 0) / domainMax) * 100));
+  const low = pos(density.intervalLow);
+  const high = pos(density.intervalHigh);
+  return `
+    <div class="b-density">
+      <div class="b-density-track">
+        <span class="b-zone b-zone-release" style="left:0;width:${pos(1)}%"></span>
+        <span class="b-zone b-zone-band" style="left:${pos(1)}%;width:${pos(2) - pos(1)}%"></span>
+        <span class="b-zone b-zone-rewash" style="left:${pos(2)}%;width:${100 - pos(2)}%"></span>
+        <span class="b-threshold-line" style="left:${pos(1)}%"><em>放行 1.0</em></span>
+        <span class="b-threshold-line" style="left:${pos(2)}%"><em>重洗 2.0</em></span>
+        <span class="b-interval-bar" style="left:${low}%;width:${Math.max(1.4, high - low)}%"></span>
+        <span class="b-point-mark" style="left:${pos(density.value)}%"></span>
+      </div>
+      <div class="b-density-values">
+        <span>证据区间下界 <strong>${density.intervalLow}</strong></span>
+        <span class="b-density-point">点估计 <strong>${density.value}</strong> ${esc(density.unit)}</span>
+        <span>证据区间上界 <strong>${density.intervalHigh}</strong></span>
+      </div>
+    </div>`;
+}
+
+function bottleClusterMemberCount(cluster) {
+  return cluster?.memberCount ?? cluster?.members?.length ?? 0;
+}
+
+function bottleMapSvg(view) {
+  const certificate = view.certificate;
+  const geometry = view.geometry ?? {};
+  const fovs = geometry.fovs ?? geometry.multiScan?.fovs ?? geometry.scan?.fovs ?? [];
+  const regions = geometry.regions ?? certificate.pendingRegions ?? [];
+  const clusters = certificate.evidenceClusters ?? [];
+  const selectedId = state.bottles.selectedCluster && clusters.some((c) => c.clusterId === state.bottles.selectedCluster)
+    ? state.bottles.selectedCluster
+    : clusters[0]?.clusterId;
+
+  const W = 980;
+  const H = 460;
+  const PAD = 30;
+  const rects = [];
+  for (const fov of fovs) {
+    if (fov.width && fov.height) rects.push({ x: fov.x ?? 0, y: fov.y ?? 0, w: fov.width, h: fov.height, kind: 'fov', id: fov.fovId });
+  }
+  for (const region of regions) {
+    const bounds = region.bounds;
+    if (bounds?.width && bounds?.height) {
+      rects.push({ x: bounds.x, y: bounds.y, w: bounds.width, h: bounds.height, kind: 'region', id: region.regionId, name: region.name });
+    }
+  }
+  const points = [];
+  for (const cluster of clusters) {
+    if (cluster.centroid) points.push(cluster.centroid);
+    for (const member of cluster.members ?? []) points.push({ x: member.gx, y: member.gy });
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const rect of rects) {
+    minX = Math.min(minX, rect.x);
+    minY = Math.min(minY, rect.y);
+    maxX = Math.max(maxX, rect.x + rect.w);
+    maxY = Math.max(maxY, rect.y + rect.h);
+  }
+  for (const point of points) {
+    minX = Math.min(minX, point.x);
+    minY = Math.min(minY, point.y);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  if (!Number.isFinite(minX)) { minX = 0; minY = 0; maxX = 1200; maxY = 720; }
+  if (maxX - minX < 1) maxX = minX + 200;
+  if (maxY - minY < 1) maxY = minY + 200;
+  const scale = Math.min((W - PAD * 2) / (maxX - minX), (H - PAD * 2) / (maxY - minY));
+  const offsetX = PAD + ((W - PAD * 2) - (maxX - minX) * scale) / 2 - minX * scale;
+  const offsetY = PAD + ((H - PAD * 2) - (maxY - minY) * scale) / 2 - minY * scale;
+  const X = (x) => x * scale + offsetX;
+  const Y = (y) => y * scale + offsetY;
+
+  const rectSvg = rects.map((rect) => rect.kind === 'fov'
+    ? `<rect x="${X(rect.x).toFixed(1)}" y="${Y(rect.y).toFixed(1)}" width="${(rect.w * scale).toFixed(1)}" height="${(rect.h * scale).toFixed(1)}" class="b-map-fov"><title>${esc(rect.id)}</title></rect>`
+    : `<rect x="${X(rect.x).toFixed(1)}" y="${Y(rect.y).toFixed(1)}" width="${(rect.w * scale).toFixed(1)}" height="${(rect.h * scale).toFixed(1)}" class="b-map-region"/><text x="${(X(rect.x) + 6).toFixed(1)}" y="${(Y(rect.y) + 16).toFixed(1)}" class="b-map-region-label">${esc(rect.name ?? rect.id)}</text>`
+  ).join('');
+
+  const clusterSvg = clusters.map((cluster) => {
+    const selected = cluster.clusterId === selectedId;
+    const dotClass = cluster.confirmedByOverlap ? 'b-map-cluster-ok' : 'b-map-cluster-single';
+    const memberDots = (cluster.members ?? []).map((member) =>
+      `<circle cx="${X(member.gx).toFixed(1)}" cy="${Y(member.gy).toFixed(1)}" r="2.1" class="b-map-spot"/>`).join('');
+    return `<g data-bottle-action="bottle-select-cluster" data-cluster="${esc(cluster.clusterId)}" class="b-map-cluster-g${selected ? ' selected' : ''}">
+      ${memberDots}
+      <circle cx="${X(cluster.centroid.x).toFixed(1)}" cy="${Y(cluster.centroid.y).toFixed(1)}" r="${selected ? 9 : 6.5}" class="${dotClass}${selected ? ' selected' : ''}"/>
+      <title>${esc(`${cluster.clusterId} · ${cluster.appearanceCount}视场/${bottleClusterMemberCount(cluster)}条亮点 · 强度中位${cluster.medianIntensity}`)}</title>
+    </g>`;
+  }).join('');
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" class="b-map-svg" role="img" aria-label="视场覆盖与亮点聚类地图">
+      <rect x="0" y="0" width="${W}" height="${H}" class="b-map-canvas"/>
+      ${rectSvg}
+      ${clusterSvg}
+    </svg>
+    <div class="b-map-legend">
+      <span><i class="b-lg b-lg-fov"></i>扫描视场足迹</span>
+      <span><i class="b-lg b-lg-region"></i>声明检验区域</span>
+      <span><i class="b-lg b-lg-ok"></i>≥2视场互证簇</span>
+      <span><i class="b-lg b-lg-single"></i>单视场簇</span>
+      <span><i class="b-lg b-lg-spot"></i>原始亮点</span>
+      <span class="muted">点击簇圆点可核对成员亮点</span>
+    </div>`;
+}
+
+function bottleMembersHtml(cluster) {
+  if (!cluster) return '<div class="empty">该签件没有证据簇</div>';
+  const members = cluster.members ?? [];
+  return `
+    <div class="b-member-head">
+      <strong>${esc(cluster.clusterId)}</strong>
+      <span>质心 (${cluster.centroid.x}, ${cluster.centroid.y})</span>
+      <span>${bottleClusterMemberCount(cluster)} 条原始亮点</span>
+      <span>${cluster.appearanceCount} 个不同视场</span>
+      <span>中位强度 ${cluster.medianIntensity} / 最大 ${cluster.maxIntensity}</span>
+      <span class="tag ${cluster.confirmedByOverlap ? 'green' : 'orange'}">${cluster.confirmedByOverlap ? '多视场互证' : '仅单视场露面'}</span>
+      ${cluster.repeatStackAppearance ? `<span class="tag orange">含 ${cluster.repeatStackAppearance} 个十倍堆叠视场</span>` : ''}
+    </div>
+    <div class="table-wrap b-member-table">
+      <table>
+        <thead><tr>
+          <th>原始亮点 spotId</th><th>所在视场</th><th>扫描遍</th>
+          <th class="num">局部 X</th><th class="num">局部 Y</th>
+          <th class="num">瓶体全局 X</th><th class="num">瓶体全局 Y</th>
+          <th class="num">强度</th><th class="num">质量</th><th class="num">回读行号</th>
+        </tr></thead>
+        <tbody>
+          ${members.map((member) => `
+            <tr>
+              <td class="mono small">${esc(member.spotId)}</td>
+              <td class="mono small">${esc(member.fovId)}</td>
+              <td class="small">${esc(member.passId ?? '—')}</td>
+              <td class="num">${member.x}</td>
+              <td class="num">${member.y}</td>
+              <td class="num">${member.gx}</td>
+              <td class="num">${member.gy}</td>
+              <td class="num"><strong>${member.intensity}</strong></td>
+              <td class="num">${member.quality ?? '—'}</td>
+              <td class="num">${member.pointRow ?? '—'}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function bottleCleaningHtml(cleaning) {
+  if (!cleaning) return '';
+  const metrics = [];
+  if (cleaning.beforeDensity != null) metrics.push(`清洗前密度 ${cleaning.beforeDensity}`);
+  if (cleaning.afterDensity != null) metrics.push(`清洗后密度 ${cleaning.afterDensity}`);
+  if (cleaning.reductionPct != null) metrics.push(`下降 ${cleaning.reductionPct}%`);
+  if (cleaning.beforeParticleCount != null) metrics.push(`清洗前颗粒 ${cleaning.beforeParticleCount}`);
+  if (cleaning.afterParticleCount != null) metrics.push(`清洗后颗粒 ${cleaning.afterParticleCount}`);
+  return `
+    <div class="b-cleaning-card">
+      <div class="b-cleaning-title">按瓶批对应封存清洗对照</div>
+      <div class="mono small">${esc(cleaning.washId ?? '—')} · ${esc(cleaning.controlType ?? '')}</div>
+      <div class="small muted">${esc(cleaning.cycle ?? '')} · 瓶码 ${esc(cleaning.bottleCode ?? '—')}</div>
+      <div class="b-cleaning-metrics">${metrics.map((item) => `<span class="tag blue">${esc(item)}</span>`).join('')}</div>
+    </div>`;
+}
+
+function bottleCertHtml(view) {
+  const cert = view.certificate;
+  if (!cert) return '<div class="empty">签件内容为空</div>';
+  const clusters = cert.evidenceClusters ?? [];
+  const selectedId = state.bottles.selectedCluster && clusters.some((c) => c.clusterId === state.bottles.selectedCluster)
+    ? state.bottles.selectedCluster
+    : clusters[0]?.clusterId;
+  const selected = clusters.find((cluster) => cluster.clusterId === selectedId) ?? null;
+  const ds = cert.dedupSummary ?? {};
+  const pending = cert.pendingRegions ?? [];
+  const ledger = cert.crossBatchLedger ?? null;
+
+  return `
+    <div class="b-cert">
+      <div class="b-cert-head">
+        <div>
+          <div class="b-cert-id mono">${esc(cert.certificateId)}</div>
+          <h3>${esc(cert.title ?? '换瓶检验放行签')}</h3>
+          <div class="muted small">${esc(view.sourceLabel ?? '')} · 瓶批 <span class="mono">${esc(cert.batchId)}</span> · 瓶码 <span class="mono">${esc(cert.bottleCode ?? '—')}</span> · 签发 ${esc(cert.issuedAt)}</div>
+        </div>
+        <div class="b-cert-verdict-box">
+          ${bVerdictBadge(cert.verdict?.status, cert.verdict?.label)}
+          <div class="small muted">判定闸门：${esc(cert.verdict?.gate ?? '—')}</div>
+        </div>
+      </div>
+
+      <div class="b-seal-row" id="bottle-seal-status"><span class="b-seal-pending">SHA-256 密签校验中…</span></div>
+
+      <div class="b-cert-grid">
+        <div class="b-map-card">${bottleMapSvg(view)}</div>
+        <div class="b-cert-side">
+          ${bottleDensityHtml(cert)}
+          <div class="b-dedup-stats">
+            <div class="b-stat"><div class="label">原始观测点</div><div class="value">${ds.rawSpotCount ?? 0}</div></div>
+            <div class="b-stat"><div class="label">去重物理簇</div><div class="value">${ds.clusterCount ?? 0}</div></div>
+            <div class="b-stat"><div class="label">互证簇</div><div class="value good">${ds.confirmedClusterCount ?? 0}</div></div>
+            <div class="b-stat"><div class="label">最多露面</div><div class="value">${ds.maxAppearance ?? 0}</div></div>
+            <div class="b-stat"><div class="label">重复观测</div><div class="value warn">${ds.duplicateObservationCount ?? 0}</div></div>
+            <div class="b-stat"><div class="label">重复膨胀倍数</div><div class="value warn">${ds.repeatInflationFactor ?? '—'}×</div></div>
+          </div>
+          <div class="b-reasons">
+            ${(cert.verdict?.reasons ?? []).map((reason) => `<div class="b-reason">· ${esc(reason)}</div>`).join('')}
+            <div class="small muted">原始观测密度（不去重）= ${cert.density?.rawObservationDensity ?? '—'} ${esc(cert.density?.unit ?? '')}；协议标准视场 K=${cert.density?.protocolFovCount ?? '—'}，实际拍摄 ${cert.density?.shotFovCount ?? '—'} 视场。</div>
+          </div>
+          ${pending.length ? `
+            <div class="b-pending-box">
+              <div class="b-pending-title">待复检区域（无独立观测重叠）</div>
+              ${pending.map((region) => `<div class="b-pending-item">
+                <strong>${esc(region.name ?? region.regionId)}</strong> <span class="mono small">${esc(region.regionId)}</span>
+                <div class="small">覆盖视场 ${region.coveringFovCount ?? (region.coveringFovIds ?? []).length} 个：${(region.coveringFovIds ?? []).map(esc).join('、') || '—'}</div>
+                <div class="small muted">${esc(region.reason ?? '需补扫复检')}</div>
+              </div>`).join('')}
+            </div>` : '<div class="b-coverage-ok">✓ 声明区域均有 ≥2 个独立视场覆盖</div>'}
+          ${bottleCleaningHtml(cert.cleaningComparison)}
+          ${ledger ? `
+            <div class="b-ledger-card">
+              <div class="b-ledger-title">共用瓶码跨单账本 · ${esc(ledger.sharedBottleCode)}</div>
+              <div class="small">早先签封批次 <span class="mono">${esc(ledger.priorBatchId)}</span> 已计残粒 <strong>${ledger.alreadyCountedParticleCount}</strong> 颗；本单真正新增 <strong class="b-ok-text">${ledger.newParticleCount}</strong> 颗。</div>
+              <div class="small muted">${esc(ledger.rule ?? '')}</div>
+            </div>` : ''}
+          ${cert.timing ? `
+            <div class="b-timing-card">
+              <div class="b-ledger-title">签发耗时（随签封存）</div>
+              <div class="small mono">worker墙钟 ${cert.timing.workerWallMs ?? '—'}ms · 聚类 ${cert.timing.clusterMs ?? '—'}ms · 分块 ${(cert.timing.chunkTimings ?? []).length}×20 FOV · 回读 ${(cert.timing.scannedPoints ?? 0).toLocaleString()} 点</div>
+            </div>` : ''}
+        </div>
+      </div>
+
+      <div class="b-evidence">
+        <h4>原始亮点证据簇（${clusters.length} 簇${cert.review?.evidenceTruncated ? '，仅展示前 200 簇' : ''}）</h4>
+        <div class="b-cluster-list">
+          ${clusters.map((cluster) => `
+            <button type="button" class="b-cluster-pill ${cluster.clusterId === selectedId ? 'active' : ''}"
+              data-bottle-action="bottle-select-cluster" data-cluster="${esc(cluster.clusterId)}">
+              <span class="mono">${esc(cluster.clusterId)}</span>
+              <span class="small">${cluster.appearanceCount}视场 · ${bottleClusterMemberCount(cluster)}点</span>
+              ${cluster.confirmedByOverlap ? '<i class="b-dot b-dot-ok"></i>' : '<i class="b-dot b-dot-single"></i>'}
+            </button>`).join('')}
+        </div>
+        ${bottleMembersHtml(selected)}
+      </div>
+    </div>`;
+}
+
+async function refreshBottleSealStatus() {
+  const node = $('#bottle-seal-status');
+  const view = state.bottles.certView;
+  if (!node || !view) return;
+  node.innerHTML = '<span class="b-seal-pending">SHA-256 密签校验中…</span>';
+  let result;
+  try {
+    result = await bottleVerifySeal(view.certificate);
+  } catch (error) {
+    result = { ok: false, reason: `verify-error: ${error.message}` };
+  }
+  const current = $('#bottle-seal-status');
+  if (!current) return;
+  if (result.ok) {
+    current.innerHTML = `<span class="b-seal-ok">密签有效</span><span class="mono small">${esc(result.expectedPrefix)}…</span><span class="muted small">浏览器按 canonical JSON 重算 SHA-256 与封存哈希一致</span>`;
+  } else {
+    current.innerHTML = `<span class="b-seal-bad">密签校验失败（${esc(result.reason ?? 'unknown')}）</span><span class="mono small">期望 ${esc(result.expectedPrefix ?? '—')} / 实算 ${esc(result.recomputedPrefix ?? '—')}</span>`;
+  }
+}
+
+function bottlePerfHtml() {
+  const perf = state.bottles.perf;
+  if (!perf) {
+    return `<section class="panel b-perf-placeholder">
+      <h3>四核回读签发台</h3>
+      <p class="desc">点击右上角「四核回读 80×5万点并签发」：4 个 worker 各处理 20 个视场（每块 100 万点，TypedArray 全量强度扫描），主进程合并候选、跨视场聚类、密度判定并签发带 SHA-256 密签的复核件；SLA 为 2000ms。</p>
+      <div class="b-contract-chips">
+        <span class="tag blue">80 FOV</span><span class="tag blue">50,000 点/FOV</span><span class="tag blue">4,000,000 点</span>
+        <span class="tag green">4 worker</span><span class="tag green">12 物理颗粒</span><span class="tag orange">SLA &lt; 2000ms</span>
+      </div>
+    </section>`;
+  }
+  const t = perf.timing;
+  return `
+    <section class="panel b-perf-panel">
+      <div class="b-perf-head">
+        <h3>四核回读签发结果</h3>
+        ${bVerdictBadge(perf.certificate.verdict.status, perf.certificate.verdict.label)}
+        <span class="b-sla ${t.meetsSla ? 'b-sla-ok' : 'b-sla-bad'}">总耗时 ${t.totalMs}ms / SLA ${t.slaMs}ms · ${t.meetsSla ? '达标' : '超时'}</span>
+      </div>
+      <div class="b-perf-stats">
+        ${bKpi('总墙钟', `${t.totalMs}<small>ms</small>`, `worker 并行墙钟 ${t.workerWallMs}ms`, t.meetsSla ? 'good' : 'bad')}
+        ${bKpi('回读点数', t.scannedPoints.toLocaleString(), `吞吐 ${t.throughputPointsPerSecond.toLocaleString()} 点/s`)}
+        ${bKpi('聚类+签封', `${Math.round((t.clusterMs + t.certBuildSealMs) * 100) / 100}<small>ms</small>`, `聚类 ${t.clusterMs}ms · 签封 ${t.certBuildSealMs}ms`)}
+        ${bKpi('去重结果', `${perf.certificate.dedupSummary.clusterCount} 簇`, `原始候选 ${perf.certificate.dedupSummary.rawSpotCount} 条 · 最多 ${perf.certificate.dedupSummary.maxAppearance} 遍`)}
+      </div>
+      <div class="table-wrap">
+        <table class="b-chunk-table">
+          <thead><tr><th>Worker 分块</th><th class="num">视场数</th><th class="num">扫描点数</th><th class="num">候选亮点</th><th class="num">块内耗时</th></tr></thead>
+          <tbody>
+            ${(t.chunkTimings ?? []).map((chunk) => `<tr>
+              <td class="mono">chunk-${chunk.chunkIndex}</td><td class="num">${chunk.fovCount}</td>
+              <td class="num">${chunk.scannedPoints.toLocaleString()}</td><td class="num">${chunk.candidateCount}</td>
+              <td class="num">${chunk.elapsedMs}ms</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+      <p class="small muted">签件 <span class="mono">${esc(perf.certificate.certificateId)}</span> 已按瓶批封存到档案（${esc(perf.archiveEntry?.batchId ?? perf.certificate.batchId)}）；下方签件复核台已载入该签，可查看 80 个视场足迹与 12 簇原始亮点。</p>
+    </section>`;
+}
+
+function bottleBlindTableHtml(o) {
+  return `
+    <section class="panel">
+      <div class="panel-head b-section-head">
+        <h3>盲测语料 · 16 瓶次</h3>
+        <div><span class="tag green">12 真换瓶</span> <span class="tag b-tag-wash">4 原瓶冲洗</span> <span class="tag orange">Δ门槛 &lt; 0.1 颗/视场</span></div>
+      </div>
+      <div class="table-wrap">
+        <table class="b-table">
+          <thead><tr>
+            <th>瓶批 / 订单</th><th>瓶码</th><th>类型</th><th class="num">真实颗粒</th>
+            <th class="num">单扫簇</th><th class="num">多扫去重</th><th class="num">密度区间<br>（颗/标准视场）</th>
+            <th class="num">Δ/视场</th><th>判定</th><th>复核</th>
+          </tr></thead>
+          <tbody>
+            ${o.blind.map((r) => `
+              <tr class="${r.verdict === 'rewash' ? 'b-row-rewash' : ''}">
+                <td class="mono small">${esc(r.batchId)}<div class="muted">${esc(r.orderId)}</div></td>
+                <td class="mono small">${esc(r.bottleCode)}</td>
+                <td>${bKindTag(r.kind)}</td>
+                <td class="num">${r.truthParticleCount ?? '—'}</td>
+                <td class="num">${r.singleClusters}</td>
+                <td class="num"><strong>${r.multiClusters}</strong><div class="muted small">原始 ${r.rawSpotCount} 点 · 最多 ${r.maxAppearance} 遍${r.stress ? ` · 堆叠${r.stress.stressStackAppearance}` : ''}</div></td>
+                <td class="num mono">${r.density.toFixed(3)}<div class="muted small">[${r.intervalLow} – ${r.intervalHigh}]</div></td>
+                <td class="num ${r.absDeltaPerFov < 0.1 ? 'b-ok-text' : 'b-bad-text'}"><strong>${r.absDeltaPerFov.toFixed(4)}</strong></td>
+                <td>${bVerdictBadge(r.verdict, r.verdictLabel)}</td>
+                <td><button type="button" class="btn small" data-bottle-action="bottle-open-blind" data-batch="${esc(r.batchId)}">查看放行签</button></td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+function bottleCalibrationHtml(o) {
+  const c = o.calibration;
+  const ok = c.withinTolerance;
+  return `
+    <section class="panel b-cal-panel">
+      <div class="panel-head b-section-head"><h3>校准瓶 · 独立加粒还原</h3>
+        <span class="tag ${ok ? 'green' : 'red'}">${ok ? `误差 ${c.countErrorPct}% ≤ ±${c.tolerancePct}%` : '超差'}</span></div>
+      <div class="b-cal-flow">
+        <div class="b-cal-node"><div class="b-cal-num">${c.baselineClusterCount}</div><div class="label">基线簇</div></div>
+        <div class="b-cal-arrow">→ 跨扫匹配 ${c.matchedBaselineClusters} 颗基线 →</div>
+        <div class="b-cal-node"><div class="b-cal-num">${c.spikeClusterCount}</div><div class="label">加粒后簇</div></div>
+        <div class="b-cal-arrow">=</div>
+        <div class="b-cal-node b-cal-hot"><div class="b-cal-num">+${c.incrementCount}</div><div class="label">还原增量 / 标定 ${c.calibratedAdded}</div></div>
+      </div>
+      <div class="b-cal-meta small muted">${esc(c.calibrationId)} · 瓶码 ${esc(c.bottleCode)} · 增量密度 ${c.incrementDensity} vs 标定密度 ${c.calibratedDensity} 颗/标准视场（K=12）· 密度误差 ${c.densityErrorPct}%</div>
+    </section>`;
+}
+
+function bottlePairHtml(o) {
+  const p = o.pair;
+  const ledger = p.ledger;
+  return `
+    <section class="panel b-pair-panel">
+      <div class="panel-head b-section-head"><h3>共用瓶码双单 · ${esc(p.sharedBottleCode)}</h3>
+        <span class="tag orange">观测窗口重叠 · 跨单核账</span></div>
+      <div class="b-pair-orders">
+        <div class="b-pair-order">
+          <div class="b-pair-order-head"><span class="mono small">${esc(p.orderA.batchId)}</span>${bVerdictBadge(p.orderA.status, p.orderA.label)}</div>
+          <div class="small">订单 ${esc(p.orderA.orderId)} · 密度 <strong>${p.orderA.density}</strong> · ${p.orderA.clusterCount} 簇 · 清洗对照 ${esc(p.orderA.cleaningComparison?.washId ?? '—')}</div>
+          <button type="button" class="btn small" data-bottle-action="bottle-open-pair" data-order="orderA">打开 A 单签件与地图</button>
+        </div>
+        <div class="b-pair-order b-pair-order-b">
+          <div class="b-pair-order-head"><span class="mono small">${esc(p.orderB.batchId)}</span>${bVerdictBadge(p.orderB.status, p.orderB.label)}</div>
+          <div class="small">订单 ${esc(p.orderB.orderId)} · 密度 <strong>${p.orderB.density}</strong>（区间 ${p.orderB.interval.low}–${p.orderB.interval.high}）· ${p.orderB.clusterCount} 簇</div>
+          <button type="button" class="btn small" data-bottle-action="bottle-open-pair" data-order="orderB">打开 B 单签件与地图</button>
+        </div>
+      </div>
+      <div class="b-ledger-list">
+        <div class="b-ledger-row"><strong>早先订单已计残粒：${ledger.alreadyCountedParticleCount} 颗</strong>
+          <div class="b-chip-list">${ledger.alreadyCounted.map((item) => `<span class="b-chip" title="匹配 ${esc(item.baseClusterId)}↔${esc(item.incomingClusterId)}">${item.centroid ? `(${item.centroid.x},${item.centroid.y})` : ''} · ${item.appearanceCount}视场</span>`).join('')}</div>
+        </div>
+        <div class="b-ledger-row"><strong class="b-ok-text">新瓶真正新增：${ledger.newParticleCount} 颗</strong>
+          <div class="b-chip-list">${ledger.newClusters.map((cluster) => `<span class="b-chip b-chip-new">${esc(cluster.clusterId)} (${cluster.centroid.x},${cluster.centroid.y}) · ${cluster.appearanceCount}视场 · 强度${cluster.medianIntensity}</span>`).join('')}</div>
+        </div>
+        <div class="b-ledger-row"><strong class="b-bad-text">无独立观测重叠、显式待复检：${p.orderB.pendingRegions.length} 区</strong>
+          ${p.orderB.pendingRegions.map((region) => `<div class="b-pending-item">
+            <strong>${esc(region.name)}</strong> <span class="mono small">${esc(region.regionId)}</span> · 仅 ${region.coveringFovCount} 个视场覆盖
+            <div class="small muted">覆盖视场：${(region.coveringFovIds ?? []).map(esc).join('、')}</div></div>`).join('')}
+        </div>
+      </div>
+    </section>`;
+}
+
+function bottleLegacyHtml(o) {
+  return `
+    <section class="panel">
+      <div class="panel-head b-section-head"><h3>历史记录重演 · 找回 naive 重复计数造成的误拦</h3>
+        <span class="tag orange">旧阈值 3.0 颗/视场 · 同一放行线 v1 重算</span></div>
+      <div class="table-wrap">
+        <table class="b-table">
+          <thead><tr>
+            <th>旧批次</th><th>瓶码</th><th>分组</th><th class="num">旧原始密度</th><th>旧结论</th>
+            <th class="num">新去重簇</th><th class="num">新密度区间</th><th class="num">最多重复/膨胀</th><th>重演结论</th><th>误拦</th><th>签件</th>
+          </tr></thead>
+          <tbody>
+            ${o.legacy.map((r) => `
+              <tr class="${r.falseBlocked ? 'b-row-false-block' : ''}">
+                <td class="mono small">${esc(r.legacyBatchId)}<div class="muted">${esc(r.recordedAt ?? '')}</div></td>
+                <td class="mono small">${esc(r.bottleCode)}</td>
+                <td>${r.group === 'false-blocked' ? '<span class="tag orange">误拦组</span>' : r.group === 'correct-block' ? '<span class="tag red">真脏拦截</span>' : '<span class="tag green">干净放行</span>'}</td>
+                <td class="num">${r.legacyRawDensity}<div class="muted small">旧线阈值 ${r.threshold} 颗/视场</div></td>
+                <td><span class="tag ${r.legacyDecision === 'blocked' ? 'red' : 'green'}">${r.legacyDecision === 'blocked' ? '拦截' : '放行'}</span></td>
+                <td class="num"><strong>${r.newClusterCount}</strong></td>
+                <td class="num mono">${r.newDensity.toFixed(3)}<div class="muted small">[${r.intervalLow}–${r.intervalHigh}]</div></td>
+                <td class="num small">${r.maxAppearance} 遍 · ${r.inflationFactor}×${r.hasTenfold ? ' · 十倍堆叠' : ''}</td>
+                <td>${bVerdictBadge(r.replayStatus, r.replayLabel)}</td>
+                <td>${r.falseBlocked ? '<span class="b-false-block-badge">误拦翻案</span>' : '<span class="muted small">—</span>'}</td>
+                <td><button type="button" class="btn small" data-bottle-action="bottle-open-legacy" data-batch="${esc(r.legacyBatchId)}">重演签</button></td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+function bottleArchiveHtml() {
+  const entries = state.bottles.archive ?? [];
+  const verifyMap = new Map((state.bottles.archiveVerify?.results ?? []).map((item) => [item.batchId, item]));
+  const checks = state.bottles.archiveChecks ?? {};
+  return `
+    <section class="panel">
+      <div class="panel-head b-section-head">
+        <h3>瓶批封存档案 · 放行状态与密度区间（含清洗对照）</h3>
+        <div>
+          <button type="button" class="btn small" data-bottle-action="bottle-seal-canonical">重新封存18份规范签</button>
+          <button type="button" class="btn small primary" data-bottle-action="bottle-verify-all">验封全部 (${entries.length})</button>
+        </div>
+      </div>
+      ${state.bottles.archiveVerify ? `<div class="b-archive-summary ${state.bottles.archiveVerify.allOk ? 'b-ok-text' : 'b-bad-text'}">
+        清单验封：${state.bottles.archiveVerify.okCount}/${state.bottles.archiveVerify.total} 份 SHA-256 全部${state.bottles.archiveVerify.allOk ? '有效' : '存在篡改/缺失'}
+      </div>` : '<div class="muted small">档案目录：.tmp/bottle-archive/（按瓶批一个签件 JSON + archive-manifest.json）；可逐份验封。</div>'}
+      <div class="table-wrap">
+        <table class="b-table">
+          <thead><tr>
+            <th>瓶批</th><th>签件ID</th><th>判定</th><th class="num">密度区间</th><th>清洗对照</th><th>密签</th><th>封存时间</th><th>验封</th><th></th>
+          </tr></thead>
+          <tbody>
+            ${entries.map((entry, index) => {
+              const checked = checks[entry.batchId] ?? verifyMap.get(entry.batchId);
+              const checkHtml = checked
+                ? (checked.ok ? '<span class="b-seal-ok">有效</span>' : `<span class="b-seal-bad">${esc(checked.reason ?? '失败')}</span>`)
+                : '<span class="muted small">未验</span>';
+              return `
+              <tr>
+                <td class="mono small">${esc(entry.batchId)}</td>
+                <td class="mono small">${esc(entry.certificateId ?? '—')}</td>
+                <td>${bVerdictBadge(entry.verdict, entry.verdictLabel)}</td>
+                <td class="num mono small">${entry.density ?? '—'}<div class="muted">[${entry.intervalLow ?? '—'}–${entry.intervalHigh ?? '—'}]</div></td>
+                <td class="mono small">${esc(entry.washId ?? '—')}</td>
+                <td class="mono small">${esc(String(entry.payloadHash ?? '').slice(0, 12))}…</td>
+                <td class="small muted">${esc((entry.sealedAt ?? '').replace('T', ' ').slice(0, 19))}</td>
+                <td id="b-arch-check-${index}">${checkHtml}</td>
+                <td class="b-arch-actions">
+                  <button type="button" class="btn small" data-bottle-action="bottle-open-archive" data-batch="${esc(entry.batchId)}">打开</button>
+                  <button type="button" class="btn small ghost" data-bottle-action="bottle-verify-one" data-batch="${esc(entry.batchId)}" data-index="${index}">验封</button>
+                </td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+function bottlePageHtml(o) {
+  const k = o.kpis;
+  const perf = state.bottles.perf?.timing;
+  const archV = state.bottles.archiveVerify;
+  const archCount = state.bottles.archive.length;
+  return `
+    <div class="bottle-page">
+      <section class="panel b-hero">
+        <div class="b-hero-text">
+          <h2>换瓶检验台 · 多视场去重放行签</h2>
+          <p class="desc">操作员扫描空瓶的多个重叠视场；系统把同一颗粒在重叠视场中的多次露面聚回一个物理实体，按「去重簇数 / 协议标准视场数」给出密度证据区间，自动判定 <strong>放行</strong> / <strong>退回重洗</strong> / <strong>待复检</strong>。复核员可随时点开任一签件，沿簇翻回全部原始亮点与所在视场。</p>
+          <div class="b-policy-chips">
+            <span class="tag green">放行 ≤ ${o.policy.releaseDensityMax} 颗/视场</span>
+            <span class="tag red">重洗 ≥ ${o.policy.rewashDensityMin} 颗/视场</span>
+            <span class="tag orange">匹配半径 ${o.policy.matchRadius} 坐标单位</span>
+            <span class="tag blue">SLA ${o.policy.slaMs}ms · ${o.policy.workerCount} worker</span>
+            <span class="tag gray">签封 SHA-256 · 按瓶批归档 · 挂清洗对照</span>
+          </div>
+        </div>
+        <div class="b-hero-actions">
+          <button type="button" class="btn primary" data-bottle-action="bottle-run-perf" id="bPerfBtn">四核回读 80×5万点 并签发</button>
+          <button type="button" class="btn" data-bottle-action="bottle-seal-canonical">封存规范签件</button>
+          <button type="button" class="btn ghost" data-bottle-action="bottle-verify-all">验封档案</button>
+        </div>
+      </section>
+
+      <section class="b-kpi-grid">
+        ${bKpi('盲测瓶次', `${k.blindRunCount}`, `真换瓶 ${k.exchangeCount} · 原瓶冲洗 ${k.washControlCount}`)}
+        ${bKpi('最坏密度差', `<span class="b-ok-text">${k.worstAbsDeltaPerFov.toFixed(4)}</span>`, '门槛 < 0.1 颗/标准视场', 'good')}
+        ${bKpi('自动判定分布', `${k.verdictCounts.release ?? 0} 放行 / ${k.verdictCounts.rewash ?? 0} 重洗`, '覆盖缺口与密度带 → 待复检')}
+        ${bKpi('校准增量误差', `${k.calibrationIncrementErrorPct.toFixed(2)}%`, '标定 +40 颗 · 容差 ±5%', k.calibrationWithinTolerance ? 'good' : 'bad')}
+        ${bKpi('历史误拦翻案', `${k.falseBlockedCount} 批`, 'OLD-20260918-01..06')}
+        ${bKpi('共用瓶码双单', `${k.pairAlreadyCounted} + ${k.pairNewCount}`, `早先已计 ${k.pairAlreadyCounted} · 新增 ${k.pairNewCount} · 待复检区 ${k.pairPendingRegions}`, k.pairPendingRegions ? 'warn' : 'good')}
+        ${bKpi('封存验封', archV ? `${archV.okCount}/${archV.total}` : `${archCount} 份`, archV ? (archV.allOk ? 'SHA-256 全部有效' : '存在失败') : '打开后可逐份验封', archV?.allOk || !archV ? 'good' : 'bad')}
+        ${bKpi('四核签件耗时', perf ? `${perf.totalMs}ms` : '未运行', perf ? `400万点 · ${perf.meetsSla ? 'SLA 达标' : 'SLA 超时'}` : '80 FOV × 50,000 点 · 门槛 2000ms', perf && !perf.meetsSla ? 'bad' : 'good')}
+      </section>
+
+      ${bottlePerfHtml()}
+
+      <section class="panel b-cert-panel" id="bottle-cert-panel">${bottleCertHtml(state.bottles.certView ?? { certificate: null })}</section>
+
+      ${bottleBlindTableHtml(o)}
+
+      <div class="b-two-col">
+        ${bottleCalibrationHtml(o)}
+        ${bottlePairHtml(o)}
+      </div>
+
+      ${bottleLegacyHtml(o)}
+
+      ${bottleArchiveHtml()}
+    </div>`;
+}
+
+function renderBottles() {
+  const root = $('#view-bottles');
+  const o = state.bottles.overview;
+  if (!o) {
+    root.innerHTML = '<div class="panel empty">瓶台数据加载中…</div>';
+    return;
+  }
+  root.innerHTML = bottlePageHtml(o);
+  refreshBottleSealStatus();
+}
+
+function renderBottleCertPanel() {
+  const panel = $('#bottle-cert-panel');
+  if (!panel) return;
+  panel.innerHTML = bottleCertHtml(state.bottles.certView ?? { certificate: null });
+  refreshBottleSealStatus();
+}
+
+async function loadBottles() {
+  const root = $('#view-bottles');
+  if (!state.bottles.loaded) {
+    root.innerHTML = '<div class="panel empty"><span class="spinner"></span> 正在装配换瓶检验台、16 瓶盲测语料与封存档案…</div>';
+    try {
+      const [overview, archiveData, pairData] = await Promise.all([
+        api('/api/bottles/overview'),
+        api('/api/bottles/archive').catch(() => ({ entries: [] })),
+        api('/api/bottles/pair').catch(() => null)
+      ]);
+      state.bottles.overview = overview;
+      state.bottles.archive = archiveData.entries ?? [];
+      state.bottles.pairDetail = pairData;
+      state.bottles.loaded = true;
+      renderBottles();
+      openBottleCert('blind', 'BATCH-20261210-B003', { silent: true });
+      try {
+        state.bottles.archiveVerify = await api('/api/bottles/archive/verify-all', { method: 'POST', body: '{}' });
+        if (state.bottles.loaded && state.tab === 'bottles') renderBottles();
+      } catch {
+        // 档案验封失败不阻塞页面。
+      }
+    } catch (error) {
+      root.innerHTML = `<div class="panel empty">换瓶检验台加载失败：${esc(error.message)}</div>`;
+    }
+  } else {
+    renderBottles();
+  }
+}
+
+async function openBottleCert(kind, key, options = {}) {
+  const panel = $('#bottle-cert-panel');
+  if (panel) panel.innerHTML = '<div class="empty"><span class="spinner"></span> 正在调取放行签与原始亮点证据…</div>';
+  try {
+    let view;
+    if (kind === 'blind') {
+      const detail = await api(`/api/bottles/blind/${encodeURIComponent(key)}`);
+      view = { certificate: detail.certificate, geometry: detail.geometry, sourceLabel: detail.title ?? `盲测瓶次 ${key}` };
+    } else if (kind === 'legacy') {
+      const detail = await api(`/api/bottles/legacy/${encodeURIComponent(key)}`);
+      view = { certificate: detail.certificate, geometry: { fovs: detail.record.fovs }, sourceLabel: `历史重演 · ${key}` };
+    } else if (kind === 'archive') {
+      const detail = await api(`/api/bottles/archive/${encodeURIComponent(key)}`);
+      view = { certificate: detail.certificate, geometry: null, sourceLabel: `封存档案签 · ${key}` };
+    } else if (kind === 'pair') {
+      const pairDetail = state.bottles.pairDetail;
+      const order = key === 'orderB' ? 'orderB' : 'orderA';
+      const certificate = pairDetail.certificates[order];
+      const orderData = pairDetail.pair[order];
+      view = {
+        certificate,
+        geometry: { fovs: orderData.scan.fovs, regions: orderData.regions ?? [] },
+        sourceLabel: `共用瓶码双单 · ${pairDetail.result[order].batchId}`
+      };
+    } else if (kind === 'perf') {
+      const perf = state.bottles.perf;
+      view = { certificate: perf.certificate, geometry: { fovs: perf.plan.fovs }, sourceLabel: '四核回读性能签（80 FOV × 50,000 点）' };
+    } else {
+      throw new Error(`未知签件来源 ${kind}`);
+    }
+    state.bottles.certView = view;
+    state.bottles.selectedCluster = null;
+    renderBottleCertPanel();
+    if (!options.silent && panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (error) {
+    if (panel) panel.innerHTML = `<div class="panel empty">签件调取失败：${esc(error.message)}</div>`;
+    toast(error.message, 'error');
+  }
+}
+
+async function runBottlePerfAction(button) {
+  if (state.bottles.perfLoading) return;
+  state.bottles.perfLoading = true;
+  button.disabled = true;
+  button.innerHTML = '<span class="spinner"></span> 4 worker 回读 400 万点…';
+  try {
+    const result = await api('/api/bottles/performance-sign', { method: 'POST', body: JSON.stringify({ seal: true }) });
+    state.bottles.perf = result;
+    toast(`四核签件生成：${result.timing.totalMs}ms（SLA 2000ms，${result.timing.meetsSla ? '达标' : '超时'}）`, result.timing.meetsSla ? 'success' : 'error');
+    renderBottles();
+    await openBottleCert('perf', null, { silent: true });
+  } catch (error) {
+    toast(`性能签发失败：${error.message}`, 'error');
+    button.disabled = false;
+    button.textContent = '四核回读 80×5万点 并签发';
+  } finally {
+    state.bottles.perfLoading = false;
+  }
+}
+
+async function verifyBottleArchiveAllAction(button) {
+  button.disabled = true;
+  const original = button.innerHTML;
+  button.innerHTML = '<span class="spinner"></span> 验封中';
+  try {
+    const result = await api('/api/bottles/archive/verify-all', { method: 'POST', body: '{}' });
+    state.bottles.archiveVerify = result;
+    toast(`档案验封 ${result.okCount}/${result.total}`, result.allOk ? 'success' : 'error');
+    renderBottles();
+  } catch (error) {
+    toast(`验封失败：${error.message}`, 'error');
+    button.disabled = false;
+    button.innerHTML = original;
+  }
+}
+
+async function sealBottleCanonicalAction(button) {
+  button.disabled = true;
+  const original = button.innerHTML;
+  button.innerHTML = '<span class="spinner"></span> 封存中';
+  try {
+    const result = await api('/api/bottles/archive/seal-canonical', { method: 'POST', body: '{}' });
+    const archiveData = await api('/api/bottles/archive');
+    state.bottles.archive = archiveData.entries ?? [];
+    state.bottles.archiveVerify = result.verification;
+    toast(`已封存 ${result.sealedCount} 份规范签；档案验封 ${result.verification.okCount}/${result.verification.total}`, 'success');
+    renderBottles();
+  } catch (error) {
+    toast(`封存失败：${error.message}`, 'error');
+    button.disabled = false;
+    button.innerHTML = original;
+  }
+}
+
+async function verifyBottleOneAction(batchId, index, button) {
+  const cell = document.getElementById(`b-arch-check-${index}`);
+  if (cell) cell.innerHTML = '<span class="b-seal-pending">验封中…</span>';
+  try {
+    const result = await api(`/api/bottles/archive/${encodeURIComponent(batchId)}/verify`);
+    state.bottles.archiveChecks = { ...(state.bottles.archiveChecks ?? {}), [batchId]: result };
+    if (cell) {
+      cell.innerHTML = result.ok
+        ? '<span class="b-seal-ok">有效</span>'
+        : `<span class="b-seal-bad">${esc(result.reason ?? '失败')}</span>`;
+    }
+    if (!result.ok) toast(`${batchId} 验封失败`, 'error');
+  } catch (error) {
+    if (cell) cell.innerHTML = `<span class="b-seal-bad">${esc(error.message)}</span>`;
+    toast(error.message, 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-bottle-action]');
+  if (!button) return;
+  const action = button.dataset.bottleAction;
+  try {
+    if (action === 'bottle-open-blind') await openBottleCert('blind', button.dataset.batch);
+    else if (action === 'bottle-open-legacy') await openBottleCert('legacy', button.dataset.batch);
+    else if (action === 'bottle-open-archive') await openBottleCert('archive', button.dataset.batch);
+    else if (action === 'bottle-open-pair') await openBottleCert('pair', button.dataset.order);
+    else if (action === 'bottle-select-cluster') {
+      state.bottles.selectedCluster = button.dataset.cluster;
+      renderBottleCertPanel();
+    } else if (action === 'bottle-run-perf') {
+      await runBottlePerfAction(button);
+    } else if (action === 'bottle-verify-all') {
+      await verifyBottleArchiveAllAction(button);
+    } else if (action === 'bottle-seal-canonical') {
+      await sealBottleCanonicalAction(button);
+    } else if (action === 'bottle-verify-one') {
+      button.disabled = true;
+      await verifyBottleOneAction(button.dataset.batch, Number(button.dataset.index), button);
+    }
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+});

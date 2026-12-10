@@ -11,6 +11,7 @@ import {
   stripMapForJson
 } from './reconcile.mjs';
 import { PerformanceIndex } from './performance-store.mjs';
+import { getBottleService } from './bottle/service.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(__dirname, '..', 'public');
@@ -281,6 +282,81 @@ export function createServer() {
           switches: index.benchmarkSwitches(iterations),
           check: index.checkAll()
         });
+        return;
+      }
+
+      // ===== 换瓶检验台 · 放行签 =====
+      if (pathname === '/api/bottles/overview' && req.method === 'GET') {
+        sendJson(res, 200, getBottleService().overview());
+        return;
+      }
+
+      const bottleBlindMatch = pathname.match(/^\/api\/bottles\/blind\/([^/]+)$/);
+      if (bottleBlindMatch && req.method === 'GET') {
+        const detail = getBottleService().blindDetail(decodeURIComponent(bottleBlindMatch[1]));
+        if (!detail) sendJson(res, 404, { error: 'bottle-run-not-found', batchId: bottleBlindMatch[1] });
+        else sendJson(res, 200, detail);
+        return;
+      }
+
+      const bottleLegacyMatch = pathname.match(/^\/api\/bottles\/legacy\/([^/]+)$/);
+      if (bottleLegacyMatch && req.method === 'GET') {
+        const detail = getBottleService().legacyDetail(decodeURIComponent(bottleLegacyMatch[1]));
+        if (!detail) sendJson(res, 404, { error: 'legacy-record-not-found', batchId: bottleLegacyMatch[1] });
+        else sendJson(res, 200, detail);
+        return;
+      }
+
+      if (pathname === '/api/bottles/pair' && req.method === 'GET') {
+        sendJson(res, 200, getBottleService().pairDetail());
+        return;
+      }
+
+      const bottleCertMatch = pathname.match(/^\/api\/bottles\/certificates\/([^/]+)$/);
+      if (bottleCertMatch && req.method === 'GET') {
+        const found = getBottleService().certificate(decodeURIComponent(bottleCertMatch[1]));
+        if (!found) sendJson(res, 404, { error: 'certificate-not-found', batchId: bottleCertMatch[1] });
+        else sendJson(res, 200, found);
+        return;
+      }
+
+      if (pathname === '/api/bottles/archive' && req.method === 'GET') {
+        sendJson(res, 200, { entries: await getBottleService().archive.list() });
+        return;
+      }
+
+      const bottleArchiveVerifyMatch = pathname.match(/^\/api\/bottles\/archive\/([^/]+)\/verify$/);
+      if (bottleArchiveVerifyMatch && req.method === 'GET') {
+        sendJson(res, 200, await getBottleService().archive.verify(decodeURIComponent(bottleArchiveVerifyMatch[1])));
+        return;
+      }
+
+      const bottleArchiveDocMatch = pathname.match(/^\/api\/bottles\/archive\/([^/]+)$/);
+      if (bottleArchiveDocMatch && req.method === 'GET') {
+        try {
+          const document_ = await getBottleService().archive.read(decodeURIComponent(bottleArchiveDocMatch[1]));
+          sendJson(res, 200, { certificate: document_ });
+        } catch {
+          sendJson(res, 404, { error: 'archived-certificate-not-found', batchId: bottleArchiveDocMatch[1] });
+        }
+        return;
+      }
+
+      if (pathname === '/api/bottles/archive/verify-all' && req.method === 'POST') {
+        sendJson(res, 200, await getBottleService().archive.verifyAll());
+        return;
+      }
+
+      if (pathname === '/api/bottles/archive/seal-canonical' && req.method === 'POST') {
+        sendJson(res, 200, await getBottleService().sealCanonicalCertificates());
+        return;
+      }
+
+      if (pathname === '/api/bottles/performance-sign' && req.method === 'POST') {
+        let body = {};
+        try { body = await readJsonBody(req); } catch { body = {}; }
+        const result = await getBottleService().runPerformanceSign({ seal: body.seal !== false });
+        sendJson(res, 200, result);
         return;
       }
 
