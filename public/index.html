@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>微珠扫描对照盘 · 多遍扫描核账</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">珠</div>
+      <div>
+        <h1>微珠扫描对照盘</h1>
+        <p>同一实物多遍扫描 · 珠号亮度分布 · 重复带定位 · 身份凭证核账</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="healthBadge" class="badge muted">连接中</span>
+      <button id="runVerifyBtn" class="btn ghost" type="button">运行全套验收</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs" aria-label="盘面切换">
+    <button type="button" data-tab="dashboard" class="active">总览与验收</button>
+    <button type="button" data-tab="sample">示例试盘（60珠×5遍）</button>
+    <button type="button" data-tab="blind">盲盘偏置定位</button>
+    <button type="button" data-tab="crossing">跨边界身份核账</button>
+    <button type="button" data-tab="performance">300万点性能</button>
+  </nav>
+
+  <main>
+    <section id="view-dashboard" class="view active"></section>
+    <section id="view-sample" class="view"></section>
+    <section id="view-blind" class="view"></section>
+    <section id="view-crossing" class="view"></section>
+    <section id="view-performance" class="view"></section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
